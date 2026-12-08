@@ -1,0 +1,30 @@
+{
+ "n_tasks": 9676,
+ "n_scored_epochs": 4838,
+ "by_split": {
+  "test": 2251,
+  "train": 2191,
+  "dev": 396
+ },
+ "flagged": 3509,
+ "by_answer": {
+  "N2": 3673,
+  "N1": 442,
+  "R": 462,
+  "W": 213,
+  "N3": 48
+ },
+ "eval_small": {
+  "n_tasks": 250,
+  "by_answer": {
+   "N2": 30,
+   "R": 30,
+   "W": 30,
+   "N1": 30,
+   "N3": 5
+  }
+ },
+ "skipped": {},
+ "empty_traces": 214,
+ "stage_mentions_masked": 7200
+}
