@@ -1,6 +1,6 @@
 """The automatic check: parse the model's answer and compare it with the consensus.
 
-Shared by the baselines, the LLM runner and the Prime Intellect environment, so
+Shared by the baselines, the LLM runner and the training environment, so
 every score in this folder uses the same rule.
 """
 
@@ -28,3 +28,11 @@ def stage_reward(completion: str, answer: str) -> float:
     """1.0 if the parsed stage equals the consensus stage, else 0.0.
     CHOICE: no partial credit for 'near misses' (e.g. N1 vs N2) in this first version."""
     return 1.0 if parse_stage(completion) == answer else 0.0
+
+
+def gave_reasons(completion: str) -> bool:
+    """A format check only, not scored for correctness: is there at least one line of
+    reasoning before the <stage> tag? Judging whether the reasons are TRUE and support
+    the stage (the RAR reward) needs the cleaned expert speech and is later work."""
+    before = _TAG.split(completion or "")[0]
+    return any(len(l.strip(" -*•\t")) >= 10 for l in before.splitlines())

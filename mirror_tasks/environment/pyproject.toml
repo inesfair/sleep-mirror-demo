@@ -1,7 +1,7 @@
 [project]
 name = "sleep-staging"
 version = "0.1.0"
-description = "Score one 30-s PSG epoch from a text summary (+ optional expert think-aloud); reward = match with 3-scorer consensus."
+description = "Stage one 30-s PSG epoch from 3 minutes of context on each side; reward = match with 3-scorer consensus."
 requires-python = ">=3.11"
 dependencies = ["verifiers>=0.5.0"]
 

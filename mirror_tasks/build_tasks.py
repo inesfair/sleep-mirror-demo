@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Cut the simulated annotation sessions into small sleep-staging tasks with a
-checkable answer.
+"""Turn the 20 demo nights into sleep-staging questions with a checkable answer.
 
-One task = one epoch that one annotator scored by hand (every flagged epoch, plus
-the confident YASA epochs they chose to correct). The model gets what the
-annotator had on screen, summarised as text, and must answer the sleep stage.
-The answer is checked against the 3-scorer BOAS consensus (`stage_true`).
+One question = one epoch. The model sees that epoch plus 3 minutes on each side
+(6 epochs before, 6 after; fewer at the start and end of the night), the time of
+night, and YASA's pre-score for the target epoch only. It must give its reasons and
+the stage. The stage is checked against the 3-scorer BOAS consensus (`stage_true`).
+The model never sees any expert or consensus label, for any epoch.
 
-Two variants of every task:
-  obs        epoch descriptors of the epoch and its neighbours, YASA's pre-score,
-             patient age/sex
-  obs+trace  the same, plus the annotator's think-aloud and tool use for that
-             epoch up to (not including) the moment they set the label, with every
-             stage name masked as [STAGE] so the answer is not read off the text
+Two sets:
+  hard  every epoch YASA flagged as uncertain (confidence < 0.60)
+  easy  a random sample of unflagged epochs, the same number per night as flagged.
+        Random, NOT the unflagged epochs annotators chose to correct: those give
+        the answer away (the simulated annotators only correct real YASA errors).
+
+What the simulated experts did and said on each flagged epoch is stored in the
+task's `info.experts` (raw, unmasked): material for SFT and for the reasons rubric
+later. It is never part of the prompt.
 
 Design choices are marked "CHOICE:" in the code and listed in README.md.
 
@@ -24,7 +27,6 @@ from __future__ import annotations
 
 import csv
 import glob
-import hashlib
 import json
 import os
 import random
@@ -37,20 +39,22 @@ OUT = os.path.join(ROOT, "mirror_tasks", "out")
 
 STAGES = ["W", "N1", "N2", "N3", "R"]
 
-# CHOICE: split by night, so no night appears in two splits. The 3 shared nights
-# (scored by all 5 annotators) are the test set: each test epoch then has 5
-# different reasoning traces for the same ground truth. Dev = 3 unique nights.
+# CHOICE: split by whole night, so no night appears in two splits. The 3 shared
+# nights (scored by all 5 annotators) are the test set. Dev = 3 unique nights.
 DEV_NIGHTS = {"sub-28", "sub-47", "sub-9"}  # one per annotator group, picked once, fixed
 
 SYSTEM_PROMPT = (
     "You are an expert sleep technologist scoring a polysomnography (PSG) recording "
-    "with the AASM rules. Each epoch is 30 seconds. You get a text summary of what is "
-    "on screen for one epoch and its neighbours, the automatic pre-score from YASA, "
-    "and sometimes the notes of a human scorer who looked at the same epoch (their "
-    "stage names are hidden as [STAGE]). The human notes can be wrong.\n\n"
-    "Decide the stage of the TARGET epoch. Think briefly, then end your reply with "
+    "with the AASM rules. Each epoch is 30 seconds. You get a text summary of the signal "
+    "for one TARGET epoch and up to 3 minutes on each side, the time of night, and the "
+    "automatic pre-score from YASA for the target epoch (YASA is often wrong on epochs "
+    "it flags as uncertain).\n\n"
+    "Decide the sleep stage of the TARGET epoch. First give your reasons as 2 to 5 short "
+    "bullet points; each names what you see and in which epochs. Then end your reply with "
     "exactly one line of the form <stage>X</stage>, where X is one of W, N1, N2, N3, R."
 )
+CONTEXT = 6  # CHOICE: 3 minutes = 6 epochs on each side (plan, short version, section 1)
+EASY_SEED = 7
 
 
 # ---------------------------------------------------------------- loading
@@ -121,11 +125,12 @@ def mask_stages(text):
 
 # ---------------------------------------------------------------- trace rendering
 
-def render_event(e, call_by_id):
-    """One line of the 'reasoning so far', or None to skip."""
+def render_event(e, call_by_id, mask=False):
+    """One line of an expert's episode, or None to skip. mask=True hides stage names."""
+    _mask = mask_stages if mask else (lambda x: (x, 0))
     t = e["type"]
     if t == "transcript":
-        text, n = mask_stages(e["text"].strip())
+        text, n = _mask(e["text"].strip())
         return f'says: "{text}"', n
     if t == "tool_call":
         a, tool = e["args"], e["tool"]
@@ -143,7 +148,7 @@ def render_event(e, call_by_id):
             ch = f" on {a['channel']}" if a.get("channel") else ""
             return f"marks a {a['kind']} event at {a['onset_s']} s, {a['duration_s']} s long{ch}", 0
         if tool == "add_comment":  # comments are written after the label; cut before
-            text, n = mask_stages(a["text"])
+            text, n = _mask(a["text"])
             return f'comments: "{text}"', n
         return None, 0  # navigation, measure (rendered from its result), undo
     if t == "tool_result":
@@ -224,144 +229,167 @@ def fmt_feat(r, col):
     return v or "-"
 
 
-def render_obs(night_meta, nd, epoch, flagged):
-    lines = [
-        f"Recording {night_meta['night']}: {night_meta['age']}-year-old {night_meta['sex']}. "
-        f"Chin EMG median over the night: {nd['emg_median']} uV.",
-        f"TARGET epoch: {epoch} (onset {epoch * 30} s){' - flagged by YASA as uncertain' if flagged else ''}.",
-        "",
-        "Epoch descriptors computed from the signal (band powers are % of 0.5-30 Hz power on C4; "
-        "SW% = share of the epoch covered by detected slow waves; counts are detections in the epoch; "
-        "EMG = chin RMS in uV; Kcx, vertex, sawt, SEM, arous, artifact are simple heuristics):",
-        "",
-        "| epoch | YASA (conf) | " + " | ".join(h for _, h in FEAT_COLS) + " |",
-        "|" + "---|" * (len(FEAT_COLS) + 2),
-    ]
-    # CHOICE: show 2 epochs either side (scorers always look at context). Neighbours
-    # show YASA's label, which is what the hypnogram on screen shows; consensus of
-    # neighbours is never shown.
-    for ep in range(epoch - 2, epoch + 3):
-        r = nd["feats"].get(ep)
-        y = nd["yasa"].get(ep)
-        if r is None or y is None:
-            continue
-        mark = "**TARGET**" if ep == epoch else str(ep)
-        lines.append(
-            f"| {mark} | {y['yasa_stage']} ({float(y['confidence']):.2f}) | "
-            + " | ".join(fmt_feat(r, c) for c, _ in FEAT_COLS) + " |"
-        )
+def clock(lights_off, seconds):
+    h, m = map(int, lights_off.split(":"))
+    total = (h * 60 + m + int(seconds // 60)) % (24 * 60)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def time_of_night(meta, epoch):
+    """CHOICE: time of night = clock time (lights-off + elapsed) and time since
+    lights off. BOAS recordings start at lights off."""
+    s = epoch * 30
+    h, m = int(s // 3600), int(s % 3600 // 60)
+    return clock(meta["lights_off"], s), f"{h} h {m:02d} min after lights off (recording lasts {meta['hours']} h)"
+
+
+def patient(meta):
+    age = f"{meta['age']}-year-old" if meta.get("age") not in (None, "", "None") else "age not recorded,"
+    sex = {"F": "female", "M": "male"}.get(meta.get("sex"), "sex not recorded")
+    return f"{age} {sex}"
+
+
+def window(nd, epoch):
+    eps = [e for e in range(epoch - CONTEXT, epoch + CONTEXT + 1) if e in nd["feats"]]
+    return eps, epoch - eps[0], eps[-1] - epoch
+
+
+def render_prompt(meta, nd, epoch, flagged):
+    eps, before, after = window(nd, epoch)
+    clk, since = time_of_night(meta, epoch)
+    edge = ""
+    if before < CONTEXT:
+        edge += f" The recording starts {before} epoch(s) before the target."
+    if after < CONTEXT:
+        edge += f" The recording ends {after} epoch(s) after the target."
     y = nd["yasa"][epoch]
     probs = ", ".join(f"{s} {float(y['p_' + s]):.2f}" for s in STAGES)
-    lines += ["", f"YASA probabilities for the target epoch: {probs}."]
+    lines = [
+        f"Patient: {patient(meta)}. Chin EMG median over the whole night: {nd['emg_median']} uV.",
+        f"TARGET epoch: {epoch}, at {clk}, {since}.",
+        f"You see {before} epochs before and {after} after it (30 s each).{edge}",
+        f"YASA pre-score for the TARGET epoch: {y['yasa_stage']} with confidence {float(y['confidence']):.2f}"
+        f"{' (flagged as uncertain)' if flagged else ''}. YASA probabilities: {probs}.",
+        "",
+        "Signal descriptors per epoch (band powers are % of 0.5-30 Hz power on C4; SW% = share of the "
+        "epoch covered by detected slow waves; spind, Kcx, vertex, sawt, REMs, SEM = detections in the "
+        "epoch; EMG = chin RMS in uV; arous = arousal detected; Kcx, vertex, sawt, SEM, arous and "
+        "artifact are simple heuristics):",
+        "",
+        "| epoch | time | " + " | ".join(h for _, h in FEAT_COLS) + " |",
+        "|" + "---|" * (len(FEAT_COLS) + 2),
+    ]
+    # CHOICE: no label of any kind for the context epochs, not even YASA's: 82% of
+    # flagged epochs share the previous epoch's stage, so a neighbour's label is
+    # nearly the answer. YASA's pre-score is shown for the target only, as on screen.
+    for ep in eps:
+        r = nd["feats"][ep]
+        rel = "**TARGET**" if ep == epoch else f"{ep - epoch:+d}"
+        lines.append(f"| {rel} | {clock(meta['lights_off'], ep * 30)} | "
+                     + " | ".join(fmt_feat(r, c) for c, _ in FEAT_COLS) + " |")
+    lines += ["", "What is the sleep stage of the TARGET epoch? Give your reasons, then <stage>X</stage>."]
     return "\n".join(lines)
 
 
-def render_trace(lines):
-    if not lines:
-        return "The scorer's notes for this epoch: (the scorer set the label without saying or doing anything first)."
-    return "The scorer's notes for this epoch, in order, up to the moment they chose a label:\n" + "\n".join(
-        f"- {l}" for l in lines
-    )
+# ---------------------------------------------------------------- expert episodes
+
+def expert_episodes(assign):
+    """{(night, epoch): [{annotator, label, notes}]} for every epoch an annotator
+    labelled by hand. Notes are raw (unmasked) and stop at the label."""
+    out = defaultdict(list)
+    for annotator, nights in sorted(assign["assignment"].items()):
+        for night in nights:
+            events = load_events(annotator, night)
+            call_by_id = {e["call_id"]: e for e in events if e["type"] == "tool_call"}
+            undone = {e["result"]["undone_call_id"] for e in events
+                      if e["type"] == "tool_result" and "undone_call_id" in (e.get("result") or {})}
+            visits = split_visits(events)
+            for row in read_tsv(os.path.join(DATA, "study", "annotations", f"{annotator}_{night}.tsv")):
+                if row["source"] != "human":
+                    continue
+                epoch = int(row["epoch"])
+                cut = reasoning_for_epoch(visits, epoch, undone) or []
+                notes = [l for l in (render_event(e, call_by_id)[0] for e in cut) if l]
+                out[(night, epoch)].append({"annotator": annotator, "label": row["final_stage"], "notes": notes})
+    return out
 
 
 # ---------------------------------------------------------------- main
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    nights_meta = {n["night"]: n for n in json.load(open(os.path.join(DATA, "dataset", "nights.json")))}
+    meta_by_night = {n["night"]: n for n in json.load(open(os.path.join(DATA, "dataset", "nights.json")))}
     assign = json.load(open(os.path.join(DATA, "study", "assignment.json")))
     shared = set(assign["shared_nights"])
-    night_cache = {}
+    experts = expert_episodes(assign)
+    rng = random.Random(EASY_SEED)
     tasks, skipped = [], Counter()
 
-    for annotator, nights in sorted(assign["assignment"].items()):
-        for night in nights:
-            nd = night_cache.setdefault(night, load_night(night))
-            split = "test" if night in shared else "dev" if night in DEV_NIGHTS else "train"
-            events = load_events(annotator, night)
-            call_by_id = {e["call_id"]: e for e in events if e["type"] == "tool_call"}
-            undone = {e["result"]["undone_call_id"] for e in events
-                      if e["type"] == "tool_result" and "undone_call_id" in (e.get("result") or {})}
-            visits = split_visits(events)
-            ann = read_tsv(os.path.join(DATA, "study", "annotations", f"{annotator}_{night}.tsv"))
-            for row in ann:
-                if row["source"] != "human":
-                    continue
-                epoch = int(row["epoch"])
-                truth = nd["feats"][epoch]["stage_true"]
-                if truth not in STAGES:  # CHOICE: drop disconnection epochs (no stage)
-                    skipped["consensus_not_a_stage"] += 1
-                    continue
-                cut = reasoning_for_epoch(visits, epoch, undone)
-                if cut is None:
-                    skipped["no_label_visit_found"] += 1
-                    continue
-                trace_lines, n_masked = [], 0
-                for e in cut:
-                    line, n = render_event(e, call_by_id)
-                    if line:
-                        trace_lines.append(line)
-                        n_masked += n
-                flagged = row["flagged"] == "1"
+    for night in sorted(meta_by_night, key=lambda n: int(n.split("-")[1])):
+        meta, nd = meta_by_night[night], load_night(night)
+        split = "test" if night in shared else "dev" if night in DEV_NIGHTS else "train"
+        valid = [e for e, r in sorted(nd["feats"].items()) if r["stage_true"] in STAGES]
+        skipped["consensus_not_a_stage"] += len(nd["feats"]) - len(valid)
+        flagged = [e for e in valid if nd["yasa"][e]["flagged"] == "1"]
+        unflagged = [e for e in valid if nd["yasa"][e]["flagged"] != "1"]
+        # CHOICE: easy set = as many random unflagged epochs as the night has flagged ones
+        easy = sorted(rng.sample(unflagged, min(len(flagged), len(unflagged))))
+        for set_name, epochs in (("hard", flagged), ("easy", easy)):
+            for epoch in epochs:
                 y = nd["yasa"][epoch]
-                obs = render_obs(nights_meta[night], nd, epoch, flagged)
-                base_id = f"{annotator}/{night}/e{epoch}"
-                info = {
-                    "annotator": annotator, "night": night, "epoch": epoch, "flagged": flagged,
-                    "yasa_stage": y["yasa_stage"], "yasa_conf": float(y["confidence"]),
-                    "annotator_label": row["final_stage"],
-                    "n_trace_lines": len(trace_lines), "n_stage_mentions_masked": n_masked,
-                    "n_speech_lines": sum(l.startswith("says") for l in trace_lines),
-                }
-                for variant, user in (
-                    ("obs", obs + "\n\nWhat is the stage of the TARGET epoch?"),
-                    ("obs+trace", obs + "\n\n" + render_trace(trace_lines)
-                     + "\n\nWhat is the stage of the TARGET epoch?"),
-                ):
-                    tasks.append({
-                        "id": f"{base_id}/{variant}",
-                        "split": split,
-                        "variant": variant,
-                        "prompt": [{"role": "system", "content": SYSTEM_PROMPT},
-                                   {"role": "user", "content": user}],
-                        "answer": truth,
-                        "info": info,
-                    })
+                eps, before, after = window(nd, epoch)
+                clk, _ = time_of_night(meta, epoch)
+                tasks.append({
+                    "id": f"{night}/e{epoch}",
+                    "split": split,
+                    "set": set_name,
+                    "prompt": [{"role": "system", "content": SYSTEM_PROMPT},
+                               {"role": "user", "content": render_prompt(meta, nd, epoch, set_name == "hard")}],
+                    "answer": nd["feats"][epoch]["stage_true"],
+                    "info": {
+                        "night": night, "epoch": epoch, "flagged": set_name == "hard",
+                        "clock": clk, "hours_after_lights_off": round(epoch * 30 / 3600, 2),
+                        "context_before": before, "context_after": after,
+                        "yasa_stage": y["yasa_stage"], "yasa_conf": float(y["confidence"]),
+                        "experts": experts.get((night, epoch), []),
+                    },
+                })
 
     with open(os.path.join(OUT, "tasks_all.jsonl"), "w") as f:
         for t in tasks:
             f.write(json.dumps(t) + "\n")
 
-    # CHOICE: a fixed, small eval set for LLM baselines: up to 30 FLAGGED test-split
-    # epochs per consensus stage (both variants), so rare stages are not swamped by
-    # N2. Flagged only, because for corrected (unflagged) epochs the mere fact that
-    # the annotator touched them tells you YASA was wrong (see README). Seeded.
+    # CHOICE: a small fixed evaluation set for LLM baselines, from the test nights:
+    # hard = up to 30 flagged epochs per consensus stage (so rare stages are not
+    # swamped by N2), easy = 60 random easy-set epochs. Seeded.
     rng = random.Random(42)
-    by_stage = defaultdict(list)
-    for t in tasks:
-        if t["split"] == "test" and t["variant"] == "obs" and t["info"]["flagged"]:
-            by_stage[t["answer"]].append(t)
-    picked, per_stage = [], 30
+    test = [t for t in tasks if t["split"] == "test"]
+    picked = []
     for s in STAGES:
-        pool = sorted(by_stage[s], key=lambda t: hashlib.md5(t["id"].encode()).hexdigest())
+        pool = sorted((t for t in test if t["set"] == "hard" and t["answer"] == s), key=lambda t: t["id"])
         rng.shuffle(pool)
-        picked += pool[:per_stage]
-    picked_ids = {t["id"].rsplit("/", 1)[0] for t in picked}
-    eval_set = [t for t in tasks if t["split"] == "test" and t["id"].rsplit("/", 1)[0] in picked_ids]
+        picked += pool[:30]
+    easy_pool = sorted((t for t in test if t["set"] == "easy"), key=lambda t: t["id"])
+    rng.shuffle(easy_pool)
+    picked += easy_pool[:60]
     with open(os.path.join(OUT, "eval_small.jsonl"), "w") as f:
-        for t in eval_set:
+        for t in picked:
             f.write(json.dumps(t) + "\n")
 
-    n_epochs = len(tasks) // 2
+    def count(ts, key):
+        return dict(Counter(key(t) for t in ts))
+
     summary = {
-        "n_tasks": len(tasks), "n_scored_epochs": n_epochs,
-        "by_split": Counter(t["split"] for t in tasks if t["variant"] == "obs"),
-        "flagged": sum(t["info"]["flagged"] for t in tasks if t["variant"] == "obs"),
-        "by_answer": Counter(t["answer"] for t in tasks if t["variant"] == "obs"),
-        "eval_small": {"n_tasks": len(eval_set), "by_answer": Counter(t["answer"] for t in eval_set if t["variant"] == "obs")},
-        "skipped": skipped,
-        "empty_traces": sum(t["info"]["n_trace_lines"] == 0 for t in tasks if t["variant"] == "obs"),
-        "stage_mentions_masked": sum(t["info"]["n_stage_mentions_masked"] for t in tasks if t["variant"] == "obs"),
+        "n_tasks": len(tasks),
+        "by_set": count(tasks, lambda t: t["set"]),
+        "by_set_and_split": count(tasks, lambda t: f"{t['set']}/{t['split']}"),
+        "hard_by_answer": count([t for t in tasks if t["set"] == "hard"], lambda t: t["answer"]),
+        "easy_by_answer": count([t for t in tasks if t["set"] == "easy"], lambda t: t["answer"]),
+        "hard_with_expert_notes": sum(bool(t["info"]["experts"]) for t in tasks if t["set"] == "hard"),
+        "short_context": sum(t["info"]["context_before"] < CONTEXT or t["info"]["context_after"] < CONTEXT for t in tasks),
+        "eval_small": {"n": len(picked), "by_set": count(picked, lambda t: t["set"]),
+                       "hard_by_answer": count([t for t in picked if t["set"] == "hard"], lambda t: t["answer"])},
+        "skipped": dict(skipped),
     }
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
