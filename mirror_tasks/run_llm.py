@@ -7,8 +7,8 @@
     python3 mirror_tasks/run_llm.py --model qwen/qwen3-8b
     python3 mirror_tasks/baselines.py --preds mirror_tasks/out/preds_qwen_qwen3-8b.jsonl
 
-By default it runs mirror_tasks/out/eval_small.jsonl (250 tasks = 125 epochs x 2
-variants). Finished tasks are skipped on a rerun, so it can be stopped and resumed.
+By default it runs mirror_tasks/out/eval_small.jsonl (149 questions from the test
+nights: 89 hard, 60 easy). Finished tasks are skipped on a rerun, so it can be stopped and resumed.
 `--mock` answers with YASA's stage instead of calling a model (checks the plumbing).
 Stdlib only.
 """
@@ -25,7 +25,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from reward import stage_reward  # noqa: E402
+from reward import gave_reasons, stage_reward  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
 
@@ -52,7 +52,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--tasks", default=os.path.join(OUT, "eval_small.jsonl"))
-    ap.add_argument("--variant", choices=["obs", "obs+trace", "both"], default="both")
+    ap.add_argument("--set", choices=["hard", "easy", "both"], default="both")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--temperature", type=float, default=0.0)
@@ -66,8 +66,8 @@ def main():
         sys.exit("Set OPENAI_API_KEY (and OPENAI_BASE_URL for a non-OpenAI provider), or use --mock.")
 
     tasks = [json.loads(l) for l in open(args.tasks)]
-    if args.variant != "both":
-        tasks = [t for t in tasks if t["variant"] == args.variant]
+    if args.set != "both":
+        tasks = [t for t in tasks if t["set"] == args.set]
     tasks = tasks[: args.limit]
     out_path = os.path.join(OUT, f"preds_{re.sub(r'[^A-Za-z0-9._-]+', '_', 'mock' if args.mock else args.model)}.jsonl")
     done = set()
@@ -78,11 +78,11 @@ def main():
 
     def run(t):
         if args.mock:
-            completion = f"YASA says so.\n<stage>{t['info']['yasa_stage']}</stage>"
+            completion = f"- YASA says so (mock answer).\n<stage>{t['info']['yasa_stage']}</stage>"
         else:
             completion = chat(base_url, key, args.model, t["prompt"], args.temperature, args.max_tokens)
-        return {"id": t["id"], "variant": t["variant"], "answer": t["answer"],
-                "completion": completion, "reward": stage_reward(completion, t["answer"])}
+        return {"id": t["id"], "set": t["set"], "answer": t["answer"], "completion": completion,
+                "reward": stage_reward(completion, t["answer"]), "gave_reasons": gave_reasons(completion)}
 
     n, total = 0, 0.0
     with open(out_path, "a") as f, ThreadPoolExecutor(args.workers) as pool:

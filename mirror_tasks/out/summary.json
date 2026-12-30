@@ -1,30 +1,48 @@
 {
- "n_tasks": 9676,
- "n_scored_epochs": 4838,
- "by_split": {
-  "test": 2251,
-  "train": 2191,
-  "dev": 396
+ "n_tasks": 4522,
+ "by_set": {
+  "hard": 2261,
+  "easy": 2261
  },
- "flagged": 3509,
- "by_answer": {
-  "N2": 3673,
-  "N1": 442,
-  "R": 462,
-  "W": 213,
-  "N3": 48
+ "by_set_and_split": {
+  "hard/train": 1678,
+  "easy/train": 1678,
+  "hard/dev": 271,
+  "easy/dev": 271,
+  "hard/test": 312,
+  "easy/test": 312
  },
+ "hard_by_answer": {
+  "N2": 1555,
+  "W": 175,
+  "N1": 241,
+  "R": 249,
+  "N3": 41
+ },
+ "easy_by_answer": {
+  "W": 459,
+  "N2": 1255,
+  "N3": 85,
+  "R": 373,
+  "N1": 89
+ },
+ "hard_with_expert_notes": 2261,
+ "short_context": 49,
  "eval_small": {
-  "n_tasks": 250,
-  "by_answer": {
+  "n": 149,
+  "by_set": {
+   "hard": 89,
+   "easy": 60
+  },
+  "hard_by_answer": {
+   "W": 6,
+   "N1": 22,
    "N2": 30,
-   "R": 30,
-   "W": 30,
-   "N1": 30,
-   "N3": 5
+   "N3": 1,
+   "R": 30
   }
  },
- "skipped": {},
- "empty_traces": 214,
- "stage_mentions_masked": 7200
+ "skipped": {
+  "consensus_not_a_stage": 47
+ }
 }
